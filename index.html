@@ -71,6 +71,14 @@
   .act-bar i{ display:block; height:100%; background:var(--teal); }
   .act-warn .act-line{ color:var(--mustard); } .act-warn .act-bar i{ background:var(--mustard); }
   .act-over .act-line{ color:var(--rust); } .act-over .act-bar i{ background:var(--rust); }
+  .act-details summary{ cursor:pointer; margin-top:7px; color:var(--text-mute); }
+  .act-m{ display:flex; justify-content:space-between; gap:10px; padding:2px 0 2px 10px; color:var(--text); }
+  .pie-legend{ font-family:var(--font-mono); font-size:11.5px; }
+  .pie-row{ display:flex; align-items:center; gap:8px; padding:5px 0; border-bottom:1px solid rgba(255,255,255,0.06); }
+  .pie-row .pie-name{ flex:1; } .pie-row .pie-pct{ width:40px; text-align:right; color:var(--text-mute); }
+  .pie-dot{ width:11px; height:11px; border-radius:2px; flex-shrink:0; }
+  .ov-toggle button{ font-size:11px; padding:5px 12px; border:1px solid var(--line); background:none; color:var(--text-mute); cursor:pointer; }
+  .ov-toggle button.active{ color:var(--ink); background:var(--mustard); border-color:var(--mustard); }
   body.locked{ overflow:hidden; }
   body.locked .wrap{ display:none !important; }
   .nav-badge{
@@ -652,6 +660,20 @@
       <span style="font-family:var(--font-mono); font-size:11px; color:var(--text-mute);">volgt de maand hierboven · telt direct mee</span>
     </div>
     <div id="actualBody" style="padding:16px 18px;"></div>
+  </div>
+
+  <div class="panel" id="overviewPanel" style="margin-top:24px;">
+    <div class="panel-head">
+      <h2>Maandoverzicht — <span id="ovMonthLabel"></span></h2>
+      <span class="ov-toggle"><button type="button" id="ovModeActual" class="active">Werkelijk</button><button type="button" id="ovModePlan">Gepland</button></span>
+    </div>
+    <div style="padding:16px 18px;">
+      <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(250px,1fr)); gap:30px;">
+        <div><div style="font-family:var(--font-mono); font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:var(--text-mute); margin-bottom:10px;">Totalen per categorie</div><div id="pieCategories"></div></div>
+        <div><div style="font-family:var(--font-mono); font-size:11px; text-transform:uppercase; letter-spacing:0.06em; color:var(--text-mute); margin-bottom:10px;">Needs · Wants · Sparen</div><div id="pieGroups"></div></div>
+      </div>
+      <div id="ovNote" style="font-family:var(--font-mono); font-size:11px; color:var(--text-mute); line-height:1.6; margin-top:16px;"></div>
+    </div>
   </div>
 
   <div class="panel" id="advisorPanel" style="margin-top:24px;">
@@ -4021,7 +4043,7 @@ function budgetMonth(){
 }
 
 function computeActuals(month){
-  const a = { byCat: {}, spent: 0, income: 0, moved: 0, movedNet: 0, uncatSpent: 0, uncatCount: 0, count: 0 };
+  const a = { merchants: {}, byCat: {}, spent: 0, income: 0, moved: 0, movedNet: 0, uncatSpent: 0, uncatCount: 0, count: 0 };
   const known = new Set(DEFAULT_CATS.map(c => c.key));
   allTransactionsCache.forEach(item => {
     if(transactionMonth(item.data) !== month) return;
@@ -4031,16 +4053,98 @@ function computeActuals(month){
     if(transferInfo(item)){ a.moved += Math.abs(amt); a.movedNet += -amt; return; } // eigen overboeking: geen uitgave of inkomen
     const cat = item.data.category || merchantRuleFor(item);
     const inCat = !!cat && known.has(cat);
+    // Per winkel bijhouden wat er in een categorie zit (bijv. welke abonnementen en wat ze kosten).
+    const addMerchant = (delta) => {
+      const key = normalizeMerchant(extractTransactionDesc(item.data)) || 'ONBEKEND';
+      const map = a.merchants[cat] || (a.merchants[cat] = new Map());
+      const m = map.get(key) || { label: key, total: 0, count: 0 };
+      m.total += delta; m.count++; map.set(key, m);
+    };
     if(amt > 0){
-      if(inCat){ a.byCat[cat] = (a.byCat[cat] || 0) - amt; a.spent -= amt; } // terugbetaling binnen een categorie
+      if(inCat){ a.byCat[cat] = (a.byCat[cat] || 0) - amt; a.spent -= amt; addMerchant(-amt); } // terugbetaling binnen een categorie
       else a.income += amt;
       return;
     }
     a.spent += -amt;
-    if(inCat) a.byCat[cat] = (a.byCat[cat] || 0) + -amt;
+    if(inCat){ a.byCat[cat] = (a.byCat[cat] || 0) + -amt; addMerchant(-amt); }
     else { a.uncatSpent += -amt; a.uncatCount++; }
   });
   return a;
+}
+
+let ovMode = null;                 // 'actual' | 'plan' | null (= werkelijk als er bankdata is, anders gepland)
+const actOpen = new Set(['subs']); // welke "betalingen"-lijstjes openstaan (abonnementen standaard)
+
+// Een eigen kleur per categorie, zodat je ze in de taart en de legenda herkent.
+const PIE_COLORS = { housing: '#7C9CC4', transport: '#5DB8A3', groceries: '#98C766', insurance: '#D9A441', debt: '#C96A5C', subs: '#B58BD1', dining: '#E08E5A', donations: '#E3A6C0', savings: '#3FB0C2', uncat: '#8A8F9C', leftover: '#454B5F' };
+const GROUP_COLORS = { needs: '#7C9CC4', wants: '#E08E5A', savings: '#3FB0C2', uncat: '#8A8F9C', leftover: '#454B5F' };
+
+function pieChartHtml(slices, money, label){
+  const live_ = slices.filter(s => s.value > 0.005);
+  const total = live_.reduce((s, x) => s + x.value, 0);
+  if(total <= 0) return '<div class="account-history-empty">Nog niets om te tonen.</div>';
+  const CX = 100, CY = 100, R = 92;
+  let angle = -Math.PI / 2;
+  const parts = live_.map(s => {
+    const frac = s.value / total;
+    const tip = `<title>${mfaEsc(s.label)}: ${mfaEsc(money(s.value))} (${Math.round(frac * 100)}%)</title>`;
+    if(frac >= 0.9999) return `<circle cx="${CX}" cy="${CY}" r="${R}" fill="${s.color}">${tip}</circle>`;
+    const next = angle + frac * 2 * Math.PI;
+    const d = `M${CX} ${CY} L${(CX + R * Math.cos(angle)).toFixed(2)} ${(CY + R * Math.sin(angle)).toFixed(2)} A${R} ${R} 0 ${frac > 0.5 ? 1 : 0} 1 ${(CX + R * Math.cos(next)).toFixed(2)} ${(CY + R * Math.sin(next)).toFixed(2)} Z`;
+    angle = next;
+    return `<path d="${d}" fill="${s.color}" stroke="var(--ink-2)" stroke-width="1.5">${tip}</path>`;
+  }).join('');
+  const legend = live_.map(s => `<div class="pie-row"><span class="pie-dot" style="background:${s.color}"></span><span class="pie-name">${mfaEsc(s.label)}</span><span>${mfaEsc(money(s.value))}</span><span class="pie-pct">${Math.round(s.value / total * 100)}%</span></div>`).join('');
+  return `<svg viewBox="0 0 200 200" role="img" aria-label="${mfaEsc(label)}" style="width:100%; max-width:230px; display:block; margin:0 auto 14px;">${parts}<circle cx="${CX}" cy="${CY}" r="50" fill="var(--ink-2)"/><text x="${CX}" y="${CY - 2}" text-anchor="middle" style="font-family:var(--font-display); font-weight:700; font-size:15px; fill:var(--text);">${mfaEsc(money(total))}</text><text x="${CX}" y="${CY + 14}" text-anchor="middle" style="font-family:var(--font-mono); font-size:8px; fill:var(--text-mute);">TOTAAL</text></svg><div class="pie-legend">${legend}</div>`;
+}
+
+// Twee soorten taart voor de gekozen maand: per categorie, en Needs / Wants / Sparen.
+// "Needs" = wonen, vervoer, boodschappen, verzekering en schulden. "Wants" = abonnementen, uit eten en donaties.
+function renderOverview(a, money){
+  const cats = document.getElementById('pieCategories');
+  const groups = document.getElementById('pieGroups');
+  if(!cats || !groups) return;
+  const mode = ovMode || (a ? 'actual' : 'plan');
+  document.getElementById('ovModeActual').classList.toggle('active', mode === 'actual');
+  document.getElementById('ovModePlan').classList.toggle('active', mode === 'plan');
+  document.getElementById('ovMonthLabel').textContent = monthLabel(budgetMonth());
+  const note = document.getElementById('ovNote');
+  const groupOf = (type) => (type === 'needs' || type === 'debt') ? 'needs' : (type === 'wants' || type === 'giving') ? 'wants' : 'savings';
+
+  if(mode === 'actual' && !a){
+    const msg = '<div class="account-history-empty">Koppel je bank en synchroniseer om te zien wat je werkelijk uitgaf, of kies "Gepland".</div>';
+    cats.innerHTML = msg; groups.innerHTML = '';
+    note.textContent = '';
+    return;
+  }
+
+  let catSlices = [], grp = { needs: 0, wants: 0, savings: 0 }, extra = [];
+  if(mode === 'actual'){
+    DEFAULT_CATS.forEach(c => {
+      const v = c.key === 'savings' ? Math.max(0, a.movedNet) : Math.max(0, a.byCat[c.key] || 0);
+      catSlices.push({ label: c.name, value: v, color: PIE_COLORS[c.key] });
+      grp[groupOf(c.type)] += v;
+    });
+    if(a.uncatSpent > 0) extra = [{ label: 'Niet ingedeeld', value: a.uncatSpent, color: PIE_COLORS.uncat }];
+    note.textContent = 'Werkelijk: wat je echt uitgaf en overmaakte in deze maand. "Sparen" is wat je naar je eigen rekeningen overmaakte. Niet-ingedeelde betalingen tellen mee als eigen stuk.';
+  } else {
+    let sum = 0;
+    DEFAULT_CATS.forEach(c => {
+      const v = Math.max(0, live[c.key] || 0);
+      catSlices.push({ label: c.name, value: v, color: PIE_COLORS[c.key] });
+      grp[groupOf(c.type)] += v; sum += v;
+    });
+    if(income - sum > 0.5) extra = [{ label: 'Nog niet verdeeld', value: income - sum, color: PIE_COLORS.leftover }];
+    note.textContent = sum > income + 0.5 ? `Gepland: je verdeelt ${money(sum - income)} meer dan je inkomen.` : 'Gepland: je budget zoals het nu op de schuiven staat.';
+  }
+  cats.innerHTML = pieChartHtml([...catSlices, ...extra], money, `Totalen per categorie, ${monthLabel(budgetMonth())}`);
+  groups.innerHTML = pieChartHtml([
+    { label: 'Needs (nodig)', value: grp.needs, color: GROUP_COLORS.needs },
+    { label: 'Wants', value: grp.wants, color: GROUP_COLORS.wants },
+    { label: 'Sparen', value: grp.savings, color: GROUP_COLORS.savings },
+    ...extra.map(e => ({ ...e, color: e.label === 'Niet ingedeeld' ? GROUP_COLORS.uncat : GROUP_COLORS.leftover }))
+  ], money, `Needs, wants en sparen, ${monthLabel(budgetMonth())}`);
+  note.textContent += ' Needs = wonen, vervoer, boodschappen, verzekering, schulden. Wants = abonnementen, uit eten, donaties.';
 }
 
 function refreshActuals(){
@@ -4069,10 +4173,18 @@ function refreshActuals(){
     let note = '';
     if(plan > 0) note = state === 'over' ? ` · ${money(spent - plan)} over` : state === 'warn' ? ` · bijna op, nog ${money(plan - spent)}` : ` · nog ${money(plan - spent)}`;
     else if(spent > 0) note = ' · niets gepland';
+    const money2 = (n) => `${cur.symbol} ${n.toLocaleString(cur.locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const ms = a.merchants[c.key] ? [...a.merchants[c.key].values()].filter(m => Math.abs(m.total) > 0.004).sort((x, y) => y.total - x.total) : [];
+    const detail = ms.length === 0 ? '' :
+      `<details class="act-details" data-cat="${c.key}"${actOpen.has(c.key) ? ' open' : ''}><summary>Wat zit erin (${ms.length})</summary>` +
+      ms.slice(0, 10).map(m => `<div class="act-m"><span>${mfaEsc(m.label)}${m.count > 1 ? ` ×${m.count}` : ''}</span><span>${money2(m.total)}</span></div>`).join('') +
+      (ms.length > 10 ? `<div class="act-m" style="color:var(--text-mute);"><span>… en ${ms.length - 10} andere</span><span></span></div>` : '') + '</details>';
     el.className = `act act-${state}`;
-    el.innerHTML = `<div class="act-line"><span>${mLabel}: ${money(spent)}${plan > 0 ? ' van ' + money(plan) : ''}${note}</span><span>${plan > 0 ? pct + '%' : ''}</span></div><div class="act-bar"><i style="width:${Math.min(100, pct)}%"></i></div>`;
+    el.innerHTML = `<div class="act-line"><span>${mLabel}: ${money(spent)}${plan > 0 ? ' van ' + money(plan) : ''}${note}</span><span>${plan > 0 ? pct + '%' : ''}</span></div><div class="act-bar"><i style="width:${Math.min(100, pct)}%"></i></div>${detail}`;
+    el.querySelectorAll('details').forEach(d => d.addEventListener('toggle', () => { if(d.open) actOpen.add(c.key); else actOpen.delete(c.key); }));
   });
 
+  renderOverview(a, money);
   const lbl = document.getElementById('actualMonthLabel');
   const body = document.getElementById('actualBody');
   if(lbl) lbl.textContent = mLabel;
@@ -4082,11 +4194,11 @@ function refreshActuals(){
     return;
   }
   const plannedSpend = DEFAULT_CATS.filter(c => c.key !== 'savings').reduce((s, c) => s + (live[c.key] || 0), 0);
-  const diff = plannedSpend - a.spent;
+  const diff = plannedSpend - Math.max(0, a.spent);
   const lab = 'font-family:var(--font-mono); font-size:10.5px; text-transform:uppercase; color:var(--text-mute); margin-bottom:4px;';
   const big = 'font-family:var(--font-display); font-weight:700; font-size:22px;';
   body.innerHTML = `<div style="display:flex; gap:26px; flex-wrap:wrap;">
-    <div><div style="${lab}">Uitgegeven</div><div style="${big}" id="actualSpent">${money(a.spent)}</div></div>
+    <div><div style="${lab}">Uitgegeven</div><div style="${big}" id="actualSpent">${money(Math.max(0, a.spent))}</div></div>
     <div><div style="${lab}">Gepland (zonder sparen)</div><div style="${big}">${money(plannedSpend)}</div></div>
     <div><div style="${lab}">${diff >= 0 ? 'Nog te besteden' : 'Over budget'}</div><div style="${big} color:${diff >= 0 ? 'var(--teal)' : 'var(--rust)'};" id="actualDiff">${money(Math.abs(diff))}</div></div>
     <div><div style="${lab}">Inkomen ontvangen</div><div style="${big}">${money(a.income)}</div><div style="font-family:var(--font-mono); font-size:11px; color:var(--text-mute);">van ${money(income)} verwacht</div></div>
@@ -4101,6 +4213,8 @@ function refreshActuals(){
 function computeSpendByCategory(){ refreshActuals(); }
 document.getElementById('saveMonthInput').addEventListener('change', refreshActuals);
 document.getElementById('saveMonthInput').addEventListener('input', refreshActuals);
+document.getElementById('ovModeActual').addEventListener('click', () => { ovMode = 'actual'; refreshActuals(); });
+document.getElementById('ovModePlan').addEventListener('click', () => { ovMode = 'plan'; refreshActuals(); });
 
 // Async-functies die in dit blok staan zijn van buiten het blok niet zichtbaar.
 // Zonder deze regel meldden de knoppen Connect / Sync / Add rule dat de bank
