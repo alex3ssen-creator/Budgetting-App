@@ -3668,18 +3668,18 @@ function renderTransactionRow(docId, t){
   const effectiveCategory = t.category || merchantRuleFor({ data: t }) || '';
   return `
     <div class="account-history-row" style="flex-wrap:wrap; align-items:center;">
-      <span style="flex:1; min-width:160px;">${date} — ${desc}</span>
+      <span style="flex:1; min-width:160px;">${mfaEsc(date)} — ${mfaEsc(desc)}</span>
       <span style="color:${amountColor}; margin-right:10px;">${amountText}</span>
       ${ownIbanHit
         ? `<span style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-mute);">↔ ${mfaEsc(tInfo.label)}</span>`
-        : `<select class="link-account-select" data-txn-id="${docId}" data-txn-desc="${desc.replace(/"/g,'&quot;')}" aria-label="Category">${categorySelectOptionsHtml(effectiveCategory)}</select>`}
+        : `<select class="link-account-select" data-txn-id="${mfaEsc(docId)}" data-txn-desc="${mfaEsc(desc)}" aria-label="Category">${categorySelectOptionsHtml(effectiveCategory)}</select>`}
     </div>
   `;
 }
 
 let allTransactionsCache = []; // [{ id, data }] — fetched once, filtered client-side from here
-let txnFilter = 'all'; // 'all' | 'uncategorized'
 let txnMonth = 'all';  // 'all' | 'YYYY-MM'
+let txnShown = 200;    // aantal getekende rijen; "Toon meer" voegt er 200 toe
 
 // Applies a category to every cached transaction from the same merchant
 // that doesn't already have one — matched in JS, not via a Firestore query.
@@ -3897,7 +3897,7 @@ function updateTxnToggle(){
   box.style.display = txnBrowserOpen ? 'block' : 'none';
   btn.textContent = `${txnBrowserOpen ? 'Verberg' : 'Toon'} transacties (${allTransactionsCache.length}) ${txnBrowserOpen ? '▴' : '▾'}`;
 }
-document.getElementById('toggleTxnBtn').addEventListener('click', () => { txnBrowserOpen = !txnBrowserOpen; updateTxnToggle(); });
+document.getElementById('toggleTxnBtn').addEventListener('click', () => { txnBrowserOpen = !txnBrowserOpen; updateTxnToggle(); if(txnBrowserOpen) renderTransactionsListFromCache(); });
 
 function renderTransactionsListFromCache(){
   updateTxnToggle();
@@ -3909,26 +3909,25 @@ function renderTransactionsListFromCache(){
   if(txnMonth !== 'all'){
     filtered = filtered.filter(item => transactionMonth(item.data) === txnMonth);
   }
-  if(txnFilter === 'uncategorized'){
-    filtered = filtered.filter(item => !item.data.category);
-  }
-
   renderMonthSummary(filtered);
+  if(!txnBrowserOpen) return; // dichtgeklapt: geen duizenden rijen bouwen die niemand ziet
 
   if(filtered.length === 0){
     container.innerHTML = `<div class="account-history-empty">${
-      allTransactionsCache.length === 0
-        ? 'No transactions synced yet — click "Sync transactions" above.'
-        : (txnFilter === 'uncategorized' ? 'Nothing left to categorize here — nice.' : 'No transactions in this month.')
+      allTransactionsCache.length === 0 ? 'No transactions synced yet — click "Sync transactions" above.' : 'No transactions in this month.'
     }</div>`;
     return;
   }
-  container.innerHTML = filtered.map(item => renderTransactionRow(item.id, item.data)).join('');
+  const shown = filtered.slice(0, txnShown);
+  container.innerHTML = shown.map(item => renderTransactionRow(item.id, item.data)).join('') +
+    (filtered.length > shown.length ? `<div style="padding:10px 0;"><button type="button" id="txnMoreBtn">Toon meer (${filtered.length - shown.length} te gaan)</button></div>` : '');
   container.querySelectorAll('[data-txn-id]').forEach(sel => {
     sel.addEventListener('change', () => {
       assignTransactionCategory(sel.dataset.txnId, sel.dataset.txnDesc, sel.value);
     });
   });
+  const more = document.getElementById('txnMoreBtn');
+  if(more) more.addEventListener('click', () => { txnShown += 200; renderTransactionsListFromCache(); });
 }
 
 function renderMonthSummary(filtered){
@@ -3948,6 +3947,7 @@ function renderMonthSummary(filtered){
 
 function setTxnMonth(month){
   txnMonth = month;
+  txnShown = 200;
   renderTransactionsListFromCache();
   computeSpendByCategory();
 }
@@ -4003,7 +4003,7 @@ function renderMerchantRulesList(){
   container.innerHTML = keys.map(merchant => {
     const cat = DEFAULT_CATS.find(c => c.key === merchantRules[merchant]);
     const catName = cat ? cat.name : (merchantRules[merchant] === 'transfer' ? 'Eigen overboeking' : merchantRules[merchant]);
-    return `<div class="account-history-row"><span>${merchant}</span><span>${catName} <button type="button" class="subitem-remove" data-remove-rule="${merchant.replace(/"/g,'&quot;')}" style="margin-left:8px;">×</button></span></div>`;
+    return `<div class="account-history-row"><span>${mfaEsc(merchant)}</span><span>${mfaEsc(catName)} <button type="button" class="subitem-remove" data-remove-rule="${mfaEsc(merchant)}" style="margin-left:8px;">×</button></span></div>`;
   }).join('');
   container.querySelectorAll('[data-remove-rule]').forEach(btn => {
     btn.addEventListener('click', () => removeMerchantRule(btn.dataset.removeRule));
